@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bolt Gravador (ESP32 → Vídeo)</title>
+  <style>
+    body {
+      font-family: system-ui, sans-serif;
+      background: #0d1117;
+      color: #e6edf3;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 20px;
+      gap: 14px;
+    }
+    h1 { margin: 0; font-size: 1.4rem; }
+    .card {
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-radius: 10px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      width: 100%;
+      max-width: 680px;
+      box-sizing: border-box;
+    }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    input, button {
+      padding: 10px 14px;
+      border-radius: 6px;
+      border: 1px solid #30363d;
+      background: #0d1117;
+      color: #e6edf3;
+      font-size: 0.95rem;
+    }
+    input { flex: 1; min-width: 180px; }
+    button { cursor: pointer; font-weight: 600; }
+    #btnConectar { background: #238636; border-color: #2ea043; }
+    #btnGravar { background: #da3633; border-color: #f85149; }
+    #btnParar { background: #6e7681; }
+    #btnBaixar { background: #1f6feb; border-color: #388bfd; display: none; text-decoration: none; padding: 10px 14px; border-radius: 6px; color: #fff; font-weight: 600; }
+    canvas {
+      width: 100%;
+      max-width: 640px;
+      aspect-ratio: 2 / 1;
+      background: #000;
+      border: 2px solid #30363d;
+      border-radius: 6px;
+      image-rendering: pixelated;
+    }
+    #status { font-size: 0.9rem; color: #8b949e; }
+  </style>
+</head>
+<body>
+  <h1>⚡ Bolt Gravador de Tela</h1>
+
+  <div class="card">
+    <div class="row">
+      <input id="ipEsp" placeholder="IP do Bolt Console (ex: 192.168.1.50)" />
+      <button id="btnConectar">Conectar</button>
+    </div>
+    <div class="row">
+      <button id="btnGravar" disabled>● Iniciar Gravação</button>
+      <button id="btnParar" disabled>■ Parar e Gerar Vídeo</button>
+      <a id="btnBaixar" download="bolt_gameplay.webm">⬇ Baixar Vídeo</a>
+    </div>
+    <div id="status">Desconectado. Digite o IP mostrado no Bolt Console.</div>
+  </div>
+
+  <canvas id="tela" width="640" height="320"></canvas>
+
+  <script>
+    const canvas = document.getElementById('tela');
+    const ctx = canvas.getContext('2d');
+    const statusEl = document.getElementById('status');
+    const btnConectar = document.getElementById('btnConectar');
+    const btnGravar = document.getElementById('btnGravar');
+    const btnParar = document.getElementById('btnParar');
+    const btnBaixar = document.getElementById('btnBaixar');
+
+    let timer = null;
+    let baseUrl = '';
+    let gravando = false;
+    let recorder = null;
+    let chunks = [];
+    let audioCtx = null;
+    let audioDest = null;
+
+    function tocarBeep(freq, durMs) {
+      if (!audioCtx || freq <= 0 || durMs <= 0) return;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'square';
+      osc.frequency.value = freq;
+      gain.gain.value = 0.08;
+      osc.connect(gain);
+      gain.connect(audioDest);
+      gain.connect(audioCtx.destination);
+      const t = audioCtx.currentTime;
+      osc.start(t);
+      osc.stop(t + durMs / 1000);
+    }
+
+    function desenharFrameOLED(bytes) {
+      ctx.fillStyle = '#000';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#fff';
+      const esc = 5; // 128*5=640, 64*5=320
+      for (let page = 0; page < 8; page++) {
+        for (let x = 0; x < 128; x++) {
+          const b = bytes[page * 128 + x];
+          for (let bit = 0; bit < 8; bit++) {
+            if (b & (1 << bit)) {
+              const y = page * 8 + bit;
+              ctx.fillRect(x * esc, y * esc, esc, esc);
+            }
+          }
+        }
+      }
+    }
+
+    async function buscarFrame() {
+      try {
+        const res = await fetch(`${baseUrl}/frame`, { cache: 'no-store' });
+        if (!res.ok) return;
+        const freq = Number(res.headers.get('X-Bolt-Freq') || 0);
+        const dur = Number(res.headers.get('X-Bolt-Dur') || 0);
+        const buf = new Uint8Array(await res.arrayBuffer());
+        if (buf.length === 1024) {
+          desenharFrameOLED(buf);
+          if (gravando && freq > 0) tocarBeep(freq, dur);
+        }
+      } catch (e) {
+        statusEl.textContent = 'Aguardando frame do Bolt Console...';
+      }
+    }
+
+    btnConectar.onclick = () => {
+      const ip = document.getElementById('ipEsp').value.trim();
+      if (!ip) return;
+      baseUrl = ip.startsWith('http') ? ip.replace(/\/$/, '') : `http://${ip}`;
+      if (timer) clearInterval(timer);
+      timer = setInterval(buscarFrame, 100); // ~10 FPS
+      btnGravar.disabled = false;
+      statusEl.textContent = `Conectado a ${baseUrl}`;
+    };
+
+    btnGravar.onclick = () => {
+      // Esquece qualquer gravacao anterior
+      chunks = [];
+      btnBaixar.style.display = 'none';
+      if (btnBaixar.href) URL.revokeObjectURL(btnBaixar.href);
+
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      audioDest = audioCtx.createMediaStreamDestination();
+
+      const streamVideo = canvas.captureStream(10);
+      const streamFinal = new MediaStream([
+        ...streamVideo.getVideoTracks(),
+        ...audioDest.stream.getAudioTracks()
+      ]);
+
+      recorder = new MediaRecorder(streamFinal, { mimeType: 'video/webm' });
+      recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
+      recorder.onstop = () => {
+        const blob = new Blob(chunks, { type: 'video/webm' });
+        const url = URL.createObjectURL(blob);
+        btnBaixar.href = url;
+        btnBaixar.style.display = 'inline-block';
+        statusEl.textContent = 'Vídeo pronto! Clique em "Baixar Vídeo".';
+      };
+
+      recorder.start();
+      gravando = true;
+      btnGravar.disabled = true;
+      btnParar.disabled = false;
+      statusEl.textContent = '● Gravando tela + sons do Bolt Console...';
+    };
+
+    btnParar.onclick = () => {
+      gravando = false;
+      if (recorder && recorder.state !== 'inactive') recorder.stop();
+      btnGravar.disabled = false;
+      btnParar.disabled = true;
+    };
+  </script>
+</body>
+</html>
